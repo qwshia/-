@@ -16,6 +16,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 from graph import build_graph, load_checkpointer
 from stream_bus import set_done, reset as reset_stream, _get as _sb_queue
 from utils import _format_attire
+from world_prompt_builder import TONES, SETTINGS, get_style_choices, register_style
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoints.db")
 
@@ -24,6 +25,8 @@ C_CYAN = "\033[96m"
 C_YELLOW = "\033[93m"
 C_GREEN = "\033[92m"
 C_RESET = "\033[0m"
+
+LAST_OPTIONS = []
 
 
 def _npc_name(npcs: dict, npc_id: str) -> str:
@@ -37,8 +40,6 @@ def _print_status(result: dict) -> None:
         print(f"{C_CYAN}[你的名字]{C_RESET}", result.get("player_name"))
     if result.get("time_phase"):
         print(f"{C_CYAN}[当前时间]{C_RESET}", result.get("time_phase"))
-    if result.get("time_limit"):
-        print(f"{C_CYAN}[关键时间]{C_RESET}", result.get("time_limit"))
     avail = result.get("available_scenes") or []
     if avail:
         print(f"{C_CYAN}[可去场景]{C_RESET}", "、".join(avail))
@@ -58,13 +59,11 @@ def _print_status(result: dict) -> None:
         for item in items:
             if isinstance(item, dict):
                 _name = str(item.get("name", "") or "").strip()
-                _count = item.get("count", 1)
                 _desc = desc_map.get(_name) or item.get("desc") or '用途不明'
             else:
                 _name = str(item).strip()
-                _count = 1
                 _desc = desc_map.get(_name, '用途不明')
-            bag_lines.append(f"{_name} (x{_count})（{_desc}）")
+            bag_lines.append(f"{_name}（{_desc}）")
         bag = "；\n".join(bag_lines)
         print(f"{C_CYAN}[背包]{C_RESET}\n{bag}")
     else:
@@ -76,9 +75,8 @@ def _print_status(result: dict) -> None:
     affs = {nid: info.get("affection", 0) for nid, info in npcs.items()}
     if affs:
         print(f"{C_CYAN}[好感度]{C_RESET}", {_npc_name(npcs, k): v for k, v in affs.items()})
-    events = result.get("world_events") or []
-    if events:
-        print(f"{C_CYAN}[世界事件]{C_RESET}", "；".join(events[-3:]))
+
+
 
 
 def _print_roster(result: dict) -> None:
@@ -87,7 +85,7 @@ def _print_roster(result: dict) -> None:
     npcs = result.get("npcs") or {}
     for npc_id, info in npcs.items():
         print(f"  - {info.get('name','')}（{npc_id}）：{info.get('role','')} | 性格{info.get('personality','?')} | "
-              f"外貌{info.get('appearance','?')} | 在 {info.get('location','?')} | 穿 {_format_attire(info.get('attire', {}))}")
+              f"外貌{info.get('appearance','?')} | 在 {info.get('location','?')} | 穿 {_format_attire(info.get('attire', []))}")
     print("=" * 40)
 
 
@@ -166,6 +164,8 @@ async def _stream_player(names: dict, silent: bool = False) -> None:
 
 
 async def _stream_round(app, msg, config, names: dict) -> dict:
+    global LAST_OPTIONS
+    LAST_OPTIONS = []
     reset_stream()
     print(f"{C_GRAY}（思考中……）{C_RESET}", flush=True)
 
@@ -194,10 +194,14 @@ async def _stream_round(app, msg, config, names: dict) -> dict:
                         print(f"\n{C_GRAY}【放弃】{ev.get('npc_name')} 最终没能做成（{ev.get('kind')}）{C_RESET}", flush=True)
                     elif ev.get("type") == "npc_move":
                         print(f"\n{C_GRAY}【系统】{ev.get('npc')} 悄悄去了 {ev.get('target_scene')}。{C_RESET}", flush=True)
+                    elif ev.get("type") in ("item_transfer", "item_acquired", "item_given"):
+                        print(f"\n{C_GRAY}【物品】{ev.get('item')} {ev.get('type')} {ev}{C_RESET}", flush=True)
                 continue
             if node_name == "npc_worker":
-                # 多并发时不打印单人台词，交由 narrator_node 统一打印
+                # 多并发时不打印单人台词（台词已由 npc_worker 直接写入 history）
                 if not is_multi:
+                    ui_events = update.get("ui_events") or []
+                    is_bystander = any(ev.get("type") == "npc_bubble" for ev in ui_events)
                     hist = update.get("history") or []
                     for e in hist:
                         sp = e.get("speaker")
@@ -209,12 +213,24 @@ async def _stream_round(app, msg, config, names: dict) -> dict:
                         else:
                             # 终端改为全量文本直出，彻底规避流式截断吞字
                             npc_name = names.get(sp, sp)
-                            print(f"\n{C_YELLOW}[{npc_name}]{C_RESET} {content}", flush=True)
-                    
-                    ui_events = update.get("ui_events") or []
+                            if is_bystander:
+                                print(f"\n{C_GRAY}【旁观】[{npc_name}]{C_RESET} {content}", flush=True)
+                            else:
+                                print(f"\n{C_YELLOW}[{npc_name}]{C_RESET} {content}", flush=True)
                     for ev in ui_events:
                         if ev.get("type") == "npc_bubble":
-                            print(f"{C_GRAY}【{ev.get('npc_name','')}】{ev.get('text')}{C_RESET}", flush=True)
+                            continue
+                        if ev.get("type") == "show_options":
+                            opts = ev.get("options") or []
+                            if opts:
+                                print(f"\n{C_CYAN}[选项]{C_RESET} " + "  ".join(f"{i+1}.{o}" for i, o in enumerate(opts)), flush=True)
+                                LAST_OPTIONS[:] = opts
+                            else:
+                                LAST_OPTIONS.clear()
+                        elif ev.get("type") == "ripple":
+                            print(f"{C_GRAY}（{ev.get('npc_name','')}：{ev.get('text','')}）{C_RESET}", flush=True)
+                        elif ev.get("type") == "observer_reaction":
+                            print(f"{C_GRAY}【旁观】{ev.get('npc_name','')}：{ev.get('text')}{C_RESET}", flush=True)
                 continue
             elif node_name == "arbiter_node":
                 hist = update.get("history") or []
@@ -223,19 +239,15 @@ async def _stream_round(app, msg, config, names: dict) -> dict:
                         print(f"\n{C_GRAY}{e['content']}{C_RESET}", flush=True)
                 ui_events = update.get("ui_events") or []
                 for ev in ui_events:
-                    if ev.get("type") == "pending_set":
-                        print(f"\n{C_GRAY}【暗流】{ev.get('npc_name')} 想做点什么，但放弃了（{ev.get('reason')}）{C_RESET}", flush=True)
-                    elif ev.get("type") == "npc_move":
+                    if ev.get("type") == "npc_move":
                         print(f"\n{C_GRAY}【系统】{ev.get('npc')} 悄悄去了 {ev.get('target_scene')}。{C_RESET}", flush=True)
                 continue
-            elif node_name == "narrator_node":
-                hist = update.get("history") or []
-                for e in hist:
-                    if e.get("speaker") not in ("system", "user") and e.get("content"):
-                        _nm = e.get("display_name", e.get("speaker", ""))
-                        print(f"\n{C_GRAY}【{_nm}】{e['content']}{C_RESET}", flush=True)
+            elif node_name == "npc_move_node":
+                ui_events = update.get("ui_events") or []
+                for ev in ui_events:
+                    if ev.get("type") == "npc_move":
+                        print(f"\n{C_GRAY}【系统】{ev.get('npc')} 去了 {ev.get('target_scene')}。{C_RESET}", flush=True)
                 continue
-            elif node_name == "action_engine":
                 hist = update.get("history") or []
                 for e in hist:
                     if e.get("speaker") == "system" and e.get("content"):
@@ -245,11 +257,6 @@ async def _stream_round(app, msg, config, names: dict) -> dict:
                 for e in hist:
                     if e.get("speaker") != "user" and e.get("content"):
                         print(f"\n{C_GRAY}{e['content']}{C_RESET}", flush=True)
-                events = update.get("world_events") or []
-                transfer_events = [e for e in events if "到了玩家手中" in str(e)]
-                if transfer_events:
-                    names = [str(e).replace("到了玩家手中", "").strip() for e in transfer_events]
-                    print(f"\n{C_GRAY}【系统】{'、'.join(names)} 到了玩家手中。{C_RESET}", flush=True)
                 continue
             elif node_name == "record_input":
                 hist = update.get("history") or []
@@ -300,7 +307,7 @@ async def main() -> None:
         thread_id = input("会话 ID（默认 script-design-session；开始新任务请换一个）：\n> ").strip()
         if not thread_id:
             thread_id = "script-design-session"
-        config = {"configurable": {"thread_id": thread_id}}
+        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 100}
 
         print("=" * 60)
         print("剧本设计游戏 · 世界引擎版（动态 NPC + 调查 + 确定性解锁）")
@@ -315,11 +322,115 @@ async def main() -> None:
             _print_roster(result)
             _print_status(result)
         else:
+            # tone
+            print("\n可选风格 tone：")
+            tone_choices = get_style_choices("tone")
+            for i, (k, cn) in enumerate(tone_choices, 1):
+                print(f"  {i}. {cn}")
+            print(f"  {len(tone_choices) + 1}. 自定义")
+            tone_input = input("选择风格编号或名称：").strip()
+            tone = ""
+            if tone_input.isdigit():
+                idx = int(tone_input) - 1
+                if 0 <= idx < len(tone_choices):
+                    tone = tone_choices[idx][0]
+                elif idx == len(tone_choices):
+                    cn = input("自定义风格中文名：").strip()
+                    if cn:
+                        tone = register_style("tone", cn)
+            elif tone_input:
+                for k, cn in tone_choices:
+                    if tone_input.lower() == k or tone_input == cn:
+                        tone = k
+                        break
+                if not tone:
+                    cn = tone_input
+                    tone = register_style("tone", cn)
+
+            # setting
+            print("\n可选类型 setting：")
+            setting_choices = get_style_choices("setting")
+            for i, (k, cn) in enumerate(setting_choices, 1):
+                print(f"  {i}. {cn}")
+            print(f"  {len(setting_choices) + 1}. 自定义")
+            setting_input = input("选择类型编号或名称：").strip()
+            setting = ""
+            if setting_input.isdigit():
+                idx = int(setting_input) - 1
+                if 0 <= idx < len(setting_choices):
+                    setting = setting_choices[idx][0]
+                elif idx == len(setting_choices):
+                    cn = input("自定义类型中文名：").strip()
+                    if cn:
+                        setting = register_style("setting", cn)
+            elif setting_input:
+                for k, cn in setting_choices:
+                    if setting_input.lower() == k or setting_input == cn:
+                        setting = k
+                        break
+                if not setting:
+                    cn = setting_input
+                    setting = register_style("setting", cn)
+
+            # scale
+            print("\n可选规模 scale：")
+            print("  1. small (NPC 1-3人, 场景 2-4个)")
+            print("  2. medium (NPC 3-8人, 场景 5-7个)")
+            print("  3. large (NPC 8+人, 场景 10+个)")
+            print("  4. 自定义 (输入 NPC 人数与场景数)")
+            scale_input = input("选择规模编号：").strip()
+            scale = "medium"
+            if scale_input == "1":
+                scale = "small"
+            elif scale_input == "2":
+                scale = "medium"
+            elif scale_input == "3":
+                scale = "large"
+            elif scale_input == "4":
+                n = input("NPC 人数：").strip()
+                m = input("场景数：").strip()
+                scale = f"NPC {n}人, 场景 {m}个"
+
+            # difficulty
+            print("\n可选难度 difficulty：")
+            print("  1. easy")
+            print("  2. normal")
+            print("  3. hard")
+            diff_input = input("选择难度编号：").strip()
+            difficulty = "normal"
+            if diff_input == "1":
+                difficulty = "easy"
+            elif diff_input == "2":
+                difficulty = "normal"
+            elif diff_input == "3":
+                difficulty = "hard"
+
+            # playability
+            print("\n可选可玩性 playability：")
+            print("  1. basic")
+            print("  2. enhanced")
+            play_input = input("选择可玩性编号：").strip()
+            playability = "enhanced"
+            if play_input == "1":
+                playability = "basic"
+            elif play_input == "2":
+                playability = "enhanced"
+
+            style_profile = {
+                "tone": tone,
+                "setting": setting,
+                "scale": scale,
+                "difficulty": difficulty,
+                "playability": playability,
+            }
+            player_name = input("\n请输入你的名字（默认：玩家）：").strip()
+            if not player_name:
+                player_name = "玩家"
             task = input(
                 "\n请给导演一句话的剧本要求（可指定NPC人数，如“两个嫌疑人”）。\n"
                 "提示：可指定NPC名字与风格（如“女主叫周砚，民国风”）；不指定则由导演自行生成。\n> "
             ).strip()
-            result = await app.ainvoke({"task": task, "style_profile": {}}, config)
+            result = await app.ainvoke({"task": task, "style_profile": style_profile, "player_name": player_name}, config)
 
             print("\n" + "=" * 40)
             print("【剧本背景】")
@@ -354,7 +465,7 @@ async def main() -> None:
 
             try:
                 msg = input(
-                    "\n[行动]（@数字/@全部 对话 | @1和@2交流 | !@N 穿上/脱掉/给我/去 物品或地点（NPC指令，需NPC同意） | !去 地点 | !调查 | !提示 | !偷 NPC名 物品名（如 !偷 卫兵 怀表） | 结局是：XXX | quit退出）：\n> "
+                    "\n[行动]（@数字 对话 | !去 地点 | !调查 物品 | !打开 物品 | !提示 | !偷 NPC | !结局是 推理 | quit退出）：\n> "
                 ).strip()
             except EOFError:
                 break
@@ -363,6 +474,11 @@ async def main() -> None:
                 break
             if not msg:
                 continue
+
+            if msg.isdigit() and LAST_OPTIONS:
+                idx = int(msg) - 1
+                if 0 <= idx < len(LAST_OPTIONS):
+                    msg = LAST_OPTIONS[idx]
 
             npcs = result.get("npcs") or {}
             names = {nid: info.get("name", nid) for nid, info in npcs.items()}

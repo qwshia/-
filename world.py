@@ -13,8 +13,8 @@ from langchain_core.messages import HumanMessage
 
 from config import world_llm
 from state import AgentState
+from world_memory_store import write_world_memory
 from utils import _parse_json
-from rag_manager import search_script_summary, add_script_summary
 from langchain_core.runnables import RunnableConfig
 from world_prompt_builder import build_world_prompt
 
@@ -87,16 +87,9 @@ def _validate_truth_leads(truth_leads, scene_names, npcs, props, item_names) -> 
 
 async def world_genesis(state: AgentState, config: RunnableConfig = None) -> dict:
     task = state.get("task", "")
-    rag_reference = ""
-    try:
-        similar_script = await search_script_summary(task, top_k=1)
-        if similar_script:
-            rag_reference = f"\n[过往剧本参考(仅供参考，不要照抄)]\n{similar_script}\n"
-            print("[导演提示] 成功检索到相似剧本，已注入参考。")
-    except Exception as e:
-        print(f"[剧本检索失败] {e}")
     style_profile = state.get("style_profile") if isinstance(state.get("style_profile"), dict) else {}
-    prompt = build_world_prompt(task, rag_reference, style_profile)
+    player_name = str(state.get("player_name", "") or "").strip()
+    prompt = build_world_prompt(task, style_profile, player_name=player_name)
     _raw_output_for_debug = ""
     parsed = {}
     npcs = {}
@@ -110,11 +103,10 @@ async def world_genesis(state: AgentState, config: RunnableConfig = None) -> dic
             
             # 1. 先解析场景（为解析 NPC 提供 fallback）
             init_scene = parsed.get("initial_scene", "大厅")
-            scene_names = [s for s in parsed.get("available_scenes", []) if isinstance(s, str)]
-            if not scene_names:
-                for s in (parsed.get("scenes", []) if isinstance(parsed.get("scenes"), list) else []):
-                    if isinstance(s, dict) and s.get("name"):
-                        scene_names.append(s["name"])
+            scene_names = []
+            for s in (parsed.get("scenes", []) if isinstance(parsed.get("scenes"), list) else []):
+                if isinstance(s, dict) and s.get("name"):
+                    scene_names.append(s["name"])
             if init_scene not in scene_names:
                 scene_names.append(init_scene)
             if not scene_names:
@@ -129,16 +121,7 @@ async def world_genesis(state: AgentState, config: RunnableConfig = None) -> dic
                 npcs[npc_id] = {
                     "name": item.get("name", npc_id),
                     "role": item.get("role", "路人"),
-                    "appearance": "",
-                    "attire": {},
                     "location": _match_scene(item.get("location"), scene_names, init_scene),
-                    "affection": 100,
-                    "memory": {"l1": []},
-                    "emotion_tags": [],
-                    "pending_intent": [],
-                    "life_events": [],
-                    "current_action": {"action": "", "since_tick": 0},
-                    "round_count": 0,
                 }
             
             if parsed and npcs:
@@ -235,21 +218,6 @@ async def world_genesis(state: AgentState, config: RunnableConfig = None) -> dic
     time_start = _extract_phase(parsed.get("time_start", ""))
     if not time_start:
         time_start = "清晨"
-    time_limit = _extract_phase(parsed.get("time_limit", ""))
-    try:
-        total_rounds = max(10, int(parsed.get("total_rounds", 30) or 30))
-    except Exception:
-        total_rounds = 30
-    time_step_delta = 8.0 / total_rounds
-    try:
-        time_turns = max(0, int(parsed.get("time_turns", 0) or 0))
-    except Exception:
-        time_turns = 0
-    _NO_TIME_WORDS = ("时间不限", "不限时", "不限时间", "没有时间限制", "无时间限制", "时间上没有限制", "不限定时限")
-    if any(w in task for w in _NO_TIME_WORDS) and time_limit:
-        print("[导演校验] 玩家要求'时间不限'，强制清空时限。", file=sys.stderr)
-        time_limit, time_turns = "", 0
-        
     # 兜底：如果没有开局时间，默认“清晨”，让世界时钟转起来
     if not time_start:
         time_start = "清晨"
@@ -348,12 +316,11 @@ async def world_genesis(state: AgentState, config: RunnableConfig = None) -> dic
         if isinstance(it, str) and it.strip():
             nm = it.strip()
             initial_names.append(nm)
-            initial_items.append({"name": nm, "desc": "", "count": 1})
+            initial_items.append({"name": nm, "desc": ""})
         elif isinstance(it, dict) and it.get("name"):
             nm = str(it["name"]).strip()
             desc = str(it.get("desc", "") or "").strip()
-            initial_names.append(nm)
-            initial_items.append({"name": nm, "desc": desc, "count": 1})
+            initial_items.append({"name": nm, "desc": desc})
 
     truth_leads = parsed.get("truth_leads", []) if isinstance(parsed.get("truth_leads"), list) else []
     for _w in _validate_truth_leads(truth_leads, scene_names, npcs, props, initial_names):
@@ -390,35 +357,42 @@ async def world_genesis(state: AgentState, config: RunnableConfig = None) -> dic
     for nid, info in npcs.items():
         npc_private_items[nid] = [p.get("name") for p in props if p.get("holder") == info.get("name") and p.get("name")]
 
-    try:
-        thread_id = "default"
-        if config and isinstance(config, dict):
-            thread_id = config.get("configurable", {}).get("thread_id", "default")
-            
-        summary_text = f"玩家要求：{task}\n背景：{parsed.get('backstory', '')}\n真相：{parsed.get('global_truth', '')}"
-        add_script_summary(thread_id, task, summary_text)
-    except Exception as e:
-        print(f"[RAG剧本写入失败] {e}")
     # ================================================================
 
     # 结局解析：单结局/多结局统一为列表
     endings_raw = parsed.get("endings", []) if isinstance(parsed.get("endings"), list) else []
     endings = []
     for _e in endings_raw:
-        if isinstance(_e, dict) and _e.get("name"):
+        if isinstance(_e, dict) and (_e.get("id") or _e.get("condition")):
             endings.append({
                 "id": str(_e.get("id", "") or "").strip() or f"ending_{len(endings) + 1}",
-                "name": str(_e.get("name", "") or "").strip(),
-                "desc": str(_e.get("desc", "") or "").strip(),
                 "condition": str(_e.get("condition", "") or "").strip(),
             })
     if not endings:
         endings = [{
             "id": "ending_1",
-            "name": "真相大白",
-            "desc": "你还原了真相，指认了真凶。",
             "condition": "玩家推理与真相核心一致",
         }]
+
+    thread_id = ""
+    if isinstance(config, dict):
+        thread_id = (config.get("configurable") or {}).get("thread_id", "")
+    else:
+        try:
+            thread_id = getattr(getattr(config, "configurable", None), "thread_id", "") or ""
+        except Exception:
+            thread_id = ""
+    if thread_id:
+        try:
+            npc_names = ", ".join(str((info or {}).get("name", nid)) for nid, info in (npcs or {}).items())
+            scene_names_text = ", ".join(str(s) for s in (scene_names or []))
+            write_world_memory(
+                thread_id, "system", "world_init",
+                f"世界生成完成：{parsed.get('backstory', '')}；场景：{scene_names_text}；NPC：{npc_names}；初始时间：{time_start}",
+                {"tick": 0, "time_phase": time_start, "scene": init_scene}
+            )
+        except Exception:
+            pass
 
     return {
         "backstory": parsed.get("backstory", "故事开始了。"),
@@ -427,34 +401,26 @@ async def world_genesis(state: AgentState, config: RunnableConfig = None) -> dic
         "endings": endings,
         "global_truth": parsed.get("global_truth", "真相未知。"),
         "truth_leads": parsed.get("truth_leads", []) if isinstance(parsed.get("truth_leads"), list) else [],
-        "allowed_entities": parsed.get("allowed_entities", []),
-        "available_scenes": scene_names,
-        "scenes": scenes,
+    "available_scenes": scene_names,
+    "scenes": scenes,
         "npcs": npcs,
         "props": props,
-        "total_rounds": total_rounds,
-        "time_step_delta": time_step_delta,
         "time_start": time_start,
-        "time_limit": time_limit,
-        "time_turns": time_turns,
-        "timed_events": [],
-        "fired_time_events": [],
         "current_scene": init_scene,
         "time_phase": time_start,
-        "time_progress": 0.0,
         "world_tick": 0,
+        "time_model_version": 2,
+        "timed_events": [],
+        "fired_time_events": [],
         "player_items": initial_items,
         "player_intent": {},
-        "item_desc_map": item_desc_map,
-        "item_transfers": [],
-        "processed_transfers": [],
-        "analysis_counter": 0,
+    "item_desc_map": item_desc_map,
+    "analysis_counter": 0,
         "last_clue_idx": 0,
         "player_revealed_clues": [],
         "secrets_revealed": [],
-        "active_crisis": {},
-        "world_events": [],
         "game_over": False,
+        "ending_used": False,
         "p2p_transcript": "",
         "opened_scenes": [],
         "steal_attempts": {},

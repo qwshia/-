@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 from constants import (
     FLOAT_FIELD_MIN, FLOAT_FIELD_MAX,
     VALID_CONNECTION_TYPES, VALID_FACTION_RELATION_TYPES,
-    VALID_RUMOR_TYPES, VALID_CONSENSUS_VISIBILITY, VALID_SOCIAL_UPDATE_OPS,
+    VALID_SOCIAL_UPDATE_OPS,
     VALID_EDGE_ATTRS, VALID_INTERACTION_TYPES,
 )
 
@@ -29,12 +29,41 @@ def _clamp(x, lo=FLOAT_FIELD_MIN, hi=FLOAT_FIELD_MAX):
         return lo
 
 
-def _canon(a: str, b: str) -> str:
-    return f"{min(a, b)}||{max(a, b)}"
+def _dirkey(a: str, b: str) -> str:
+    return f"{a}->{b}"
 
 
 def secret_key(owner_id: str, fact: str) -> str:
     return f"{owner_id}::{hashlib.sha1(fact.encode('utf-8')).hexdigest()[:12]}"
+
+
+def normalize_known_by(kb, valid_npc_ids=None, allow_player=True, exclude=None) -> list:
+    """统一 known_by 的清洗：去重、去空、仅保留合法 npc_id（或 player）。
+
+    valid_npc_ids 为合法 NPC id 集合；为空时不做 id 校验（仅去重/去空）。
+    allow_player 控制是否允许 "player" 条目。
+    exclude 为需排除的 id 集合（如秘密主人自身），避免 owner 出现在自己的 known_by 中。
+    """
+    out = []
+    seen = set()
+    valid = set(valid_npc_ids or [])
+    excluded = set(exclude or [])
+    items = kb if isinstance(kb, list) else ([kb] if kb is not None else [])
+    for x in items:
+        v = "" if x is None else str(x).strip()
+        if not v or v in excluded or v in seen:
+            continue
+        if v == "player":
+            if not allow_player:
+                continue
+            seen.add(v)
+            out.append(v)
+            continue
+        if valid and v not in valid:
+            continue
+        seen.add(v)
+        out.append(v)
+    return out
 
 
 def _now_tick(state: dict) -> int:
@@ -49,43 +78,13 @@ def empty_social_graph(npcs: Optional[Dict[str, dict]] = None) -> dict:
         "schema_version": 1,
         "npcs": {},
         "relationships": {},   # canonical key -> edge dict
-        "secrets": {},         # secret_key -> secret dict
-        "consensus_regions": {},
         "factions": {},
         "rumors": {},
         "reputation": {"global": 0.5, "factions": {}},
-        "grudges": {},
-        "debts": {},
     }
     for nid, info in (npcs or {}).items():
-        graph["npcs"][nid] = {"name": (info or {}).get("name", nid)}
-        graph["grudges"].setdefault(nid, [])
-        graph["debts"].setdefault(nid, [])
+        graph["npcs"][nid] = {"name": (info or {}).get("name", nid), "faction_ids": []}
     return graph
-
-
-def init_secrets_from_npcs(graph: dict, npcs: Optional[Dict[str, dict]] = None) -> dict:
-    g = copy.deepcopy(graph or empty_social_graph(npcs))
-    for nid, info in (npcs or {}).items():
-        for c in ((info or {}).get("cognition") or []):
-            if not (isinstance(c, dict) and c.get("type") == "secret"):
-                continue
-            fact = str(c.get("content", "") or "").strip()
-            if not fact:
-                continue
-            kb = [str(x).strip() for x in (c.get("known_by") or []) if str(x).strip()]
-            if nid not in kb:
-                kb = [nid] + kb
-            k = secret_key(nid, fact)
-            g.setdefault("secrets", {})[k] = {
-                "owner": nid,
-                "fact": fact,
-                "known_by": list(dict.fromkeys(kb)),
-                "player_knows": "player" in kb,
-                "revealed_tick": None,
-                "reveal_condition": str(c.get("reveal_condition", "") or "").strip(),
-            }
-    return g
 
 
 def merge_social_graph(left: Optional[dict], right: Optional[dict]) -> dict:
@@ -95,11 +94,17 @@ def merge_social_graph(left: Optional[dict], right: Optional[dict]) -> dict:
     if not right:
         right = {}
     out = copy.deepcopy(left)
-    # npcs 索引
+    # npcs 索引（含 faction_ids 并集）
     for nid, info in (right.get("npcs") or {}).items():
         out.setdefault("npcs", {}).setdefault(nid, {})
         out["npcs"][nid].update(info or {})
-    # relationships
+        # faction_ids 取并集
+        cur_fids = list(out["npcs"][nid].get("faction_ids") or [])
+        for fid in (info or {}).get("faction_ids") or []:
+            if fid not in cur_fids:
+                cur_fids.append(fid)
+        out["npcs"][nid]["faction_ids"] = cur_fids
+    # relationships（含 via 并集）
     for key, e in (right.get("relationships") or {}).items():
         cur = out.setdefault("relationships", {}).get(key)
         if cur is None:
@@ -112,50 +117,19 @@ def merge_social_graph(left: Optional[dict], right: Optional[dict]) -> dict:
         for k in ("interactions", "last_tick"):
             if k in (e or {}):
                 merged[k] = max(int(merged.get(k, 0)), int(e.get(k, 0)))
-        # connection_types 并集
         ct = set(merged.get("connection_types") or [])
         ct |= set((e or {}).get("connection_types") or [])
         merged["connection_types"] = sorted(ct)
-        # history 并集去重保序
+        if (e or {}).get("via"):
+            merged["via"] = (e or {}).get("via")
+        if (e or {}).get("last_interaction_type"):
+            merged["last_interaction_type"] = (e or {}).get("last_interaction_type")
         hist = list(merged.get("history") or [])
         for h in (e or {}).get("history") or []:
             if h not in hist:
                 hist.append(h)
         merged["history"] = hist[-10:]
         out["relationships"][key] = merged
-    # secrets：known_by 取并集
-    for key, s in (right.get("secrets") or {}).items():
-        cur = out.setdefault("secrets", {}).get(key)
-        if cur is None:
-            out["secrets"][key] = copy.deepcopy(s)
-            continue
-        merged = copy.deepcopy(cur)
-        kb = list(merged.get("known_by") or [])
-        for k in (s or {}).get("known_by") or []:
-            if k not in kb:
-                kb.append(k)
-        merged["known_by"] = kb
-        merged["player_knows"] = bool(merged.get("player_knows")) or bool((s or {}).get("player_knows"))
-        if (s or {}).get("revealed_tick") is not None:
-            merged["revealed_tick"] = (s or {}).get("revealed_tick")
-        if (s or {}).get("reveal_condition"):
-            merged["reveal_condition"] = (s or {}).get("reveal_condition")
-        out["secrets"][key] = merged
-    # consensus_regions
-    for cid, c in (right.get("consensus_regions") or {}).items():
-        cur = out.setdefault("consensus_regions", {}).get(cid)
-        if cur is None:
-            out["consensus_regions"][cid] = copy.deepcopy(c)
-            continue
-        merged = copy.deepcopy(cur)
-        mems = list(merged.get("members") or [])
-        for m in (c or {}).get("members") or []:
-            if m not in mems:
-                mems.append(m)
-        merged["members"] = mems
-        if "level" in (c or {}):
-            merged["level"] = max(float(merged.get("level", 0.0)), float((c or {}).get("level", 0.0)))
-        out["consensus_regions"][cid] = merged
     # factions
     for fid, f in (right.get("factions") or {}).items():
         cur = out.setdefault("factions", {}).get(fid)
@@ -163,12 +137,17 @@ def merge_social_graph(left: Optional[dict], right: Optional[dict]) -> dict:
             out["factions"][fid] = copy.deepcopy(f)
             continue
         merged = copy.deepcopy(cur)
-        for k in ("members", "allies", "hostiles"):
-            lst = list(merged.get(k) or [])
-            for x in (f or {}).get(k) or []:
-                if x not in lst:
-                    lst.append(x)
-            merged[k] = lst
+        mems = list(merged.get("members") or [])
+        for x in (f or {}).get("members") or []:
+            if x not in mems:
+                mems.append(x)
+        merged["members"] = mems
+        # relations union
+        rels = list(merged.get("relations") or [])
+        for r in (f or {}).get("relations") or []:
+            if r not in rels:
+                rels.append(copy.deepcopy(r))
+        merged["relations"] = rels
         for k in ("goal", "name"):
             if (f or {}).get(k):
                 merged[k] = (f or {}).get(k)
@@ -184,14 +163,6 @@ def merge_social_graph(left: Optional[dict], right: Optional[dict]) -> dict:
             cur_rep["global"] = right["reputation"]["global"]
         for fid, v in (right["reputation"].get("factions") or {}).items():
             cur_rep.setdefault("factions", {})[fid] = v
-    # grudges / debts：按 owner 追加去重
-    for field in ("grudges", "debts"):
-        for owner, items in (right.get(field) or {}).items():
-            cur_list = out.setdefault(field, {}).setdefault(owner, [])
-            for it in (items or []):
-                key = (it.get("target"), it.get("reason"))
-                if not any((x.get("target"), x.get("reason")) == key for x in cur_list):
-                    cur_list.append(copy.deepcopy(it))
     return out
 
 
@@ -200,18 +171,18 @@ def merge_social_graph(left: Optional[dict], right: Optional[dict]) -> dict:
 # ============================================================
 def _edge_default(a, b):
     return {
-        "a": min(a, b), "b": max(a, b),
-        "familiarity": 0.1, "trust": 0.2, "tension": 0.0,
-        "affinity": 0.15, "respect": 0.2, "fear": 0.0,
-        "obligation": 0.0, "resentment": 0.0, "curiosity": 0.2,
-        "dependency": 0.0,
+        "a": a, "b": b,
+        "familiarity": 0.1, "trust": 0.2,
+        "affinity": 0.15, "fear": 0.0,
+        "resentment": 0.0, "dependency": 0.0,
         "interactions": 0, "last_tick": 0, "last_interaction_type": "",
-        "connection_types": [], "history": [],
+        "connection_types": [], "via": None,
+        "history": [],
     }
 
 
 def get_relationship(graph: dict, a: str, b: str) -> dict:
-    key = _canon(a, b)
+    key = _dirkey(a, b)
     e = (graph or {}).get("relationships", {}).get(key)
     if e is None:
         return _edge_default(a, b)
@@ -220,13 +191,12 @@ def get_relationship(graph: dict, a: str, b: str) -> dict:
     return out
 
 
-def record_interaction(graph, a, b, tick=0, df=0.0, dt=0.0, dtension=0.0,
-                      daffinity=0.0, drespect=0.0, dfear=0.0, dobligation=0.0,
-                      dresentment=0.0, dcuriosity=0.0, ddependency=0.0,
+def record_interaction(graph, a, b, tick=0, df=0.0, dt=0.0,
+                      daffinity=0.0, dfear=0.0, dresentment=0.0, ddependency=0.0,
                       interaction_type="", note=None, damping=0.02,
-                      connection_type=None):
+                       connection_type=None, via=None):
     g = copy.deepcopy(graph or {})
-    key = _canon(a, b)
+    key = _dirkey(a, b)
     rels = g.setdefault("relationships", {})
     e = rels.get(key)
     if e is None:
@@ -237,13 +207,9 @@ def record_interaction(graph, a, b, tick=0, df=0.0, dt=0.0, dtension=0.0,
         return max(-damping, min(damping, v))
     e["familiarity"] = _clamp(e.get("familiarity", 0.1) + _d(df))
     e["trust"] = _clamp(e.get("trust", 0.2) + _d(dt))
-    e["tension"] = _clamp(e.get("tension", 0.0) + _d(dtension))
-    e["affinity"] = _clamp(e.get("affinity", 0.15) + _d(daffinity if daffinity else (df + dt - dtension) / 3.0))
-    e["respect"] = _clamp(e.get("respect", 0.2) + _d(drespect))
+    e["affinity"] = _clamp(e.get("affinity", 0.15) + _d(daffinity if daffinity else (df + dt) / 2.0))
     e["fear"] = _clamp(e.get("fear", 0.0) + _d(dfear))
-    e["obligation"] = _clamp(e.get("obligation", 0.0) + _d(dobligation))
     e["resentment"] = _clamp(e.get("resentment", 0.0) + _d(dresentment))
-    e["curiosity"] = _clamp(e.get("curiosity", 0.2) + _d(dcuriosity))
     e["dependency"] = _clamp(e.get("dependency", 0.0) + _d(ddependency))
     e["interactions"] = int(e.get("interactions", 0)) + 1
     e["last_tick"] = tick
@@ -253,6 +219,8 @@ def record_interaction(graph, a, b, tick=0, df=0.0, dt=0.0, dtension=0.0,
         ct = set(e.get("connection_types") or [])
         ct.add(connection_type)
         e["connection_types"] = sorted(ct)
+    if via:
+        e["via"] = via
     if note:
         hist = list(e.get("history") or [])
         hist.append(str(note)[:80])
@@ -262,7 +230,7 @@ def record_interaction(graph, a, b, tick=0, df=0.0, dt=0.0, dtension=0.0,
 
 def set_relationship(graph, a, b, **fields):
     g = copy.deepcopy(graph or {})
-    key = _canon(a, b)
+    key = _dirkey(a, b)
     e = g.setdefault("relationships", {}).get(key)
     if e is None:
         e = _edge_default(a, b)
@@ -280,6 +248,8 @@ def set_relationship(graph, a, b, **fields):
         e["history"] = hist[-10:]
     if "last_interaction_type" in fields:
         e["last_interaction_type"] = str(fields["last_interaction_type"])
+    if "via" in fields:
+        e["via"] = fields["via"]
     return g
 
 
@@ -295,7 +265,7 @@ def connect(graph, a, b, connection_type, tick=0, strength=0.5, note=None):
 
 def disconnect(graph, a, b, tick=0, note=None, dormant=True):
     g = copy.deepcopy(graph or {})
-    key = _canon(a, b)
+    key = _dirkey(a, b)
     e = g.get("relationships", {}).get(key)
     if e is None:
         return g
@@ -312,108 +282,71 @@ def disconnect(graph, a, b, tick=0, note=None, dormant=True):
 
 
 # ============================================================
-# 秘密知情
+# 秘密连接（leverage / shared）
 # ============================================================
-def expand_known_by(graph, owner_id, fact, new_knower, tick=None):
+def add_secret_connection(graph, owner_id, knower_id, shared=False, tick=0, fact=""):
+    """建立秘密连接：knower 知道 owner 的秘密。shared=True 表示双方互知。"""
+    if owner_id == knower_id:
+        return graph
     g = copy.deepcopy(graph or {})
-    k = secret_key(owner_id, fact)
-    sec = g.setdefault("secrets", {}).setdefault(k, {
-        "owner": owner_id, "fact": fact, "known_by": [owner_id],
-        "player_knows": False, "revealed_tick": None,
-        "reveal_condition": "",
-    })
-    kb = list(sec.get("known_by") or [])
-    if new_knower and new_knower not in kb:
-        kb.append(new_knower)
-    sec["known_by"] = kb
-    if new_knower == "player":
-        sec["player_knows"] = True
-        sec["revealed_tick"] = tick
+    note = f"秘密:{str(fact)[:40]}" if fact else None
+    if shared:
+        g = record_interaction(g, owner_id, knower_id, tick=tick,
+                              connection_type="secret_shared", note=note)
+        g = record_interaction(g, knower_id, owner_id, tick=tick,
+                              connection_type="secret_shared", note=note)
+    else:
+        g = record_interaction(g, owner_id, knower_id, tick=tick,
+                              connection_type="secret_leveraged",
+                              note=f"被要挟:{str(fact)[:40]}" if fact else None)
+        g = record_interaction(g, knower_id, owner_id, tick=tick,
+                              connection_type="secret_leverage", note=note)
     return g
 
 
-def who_knows(graph, owner_id, fact):
-    k = secret_key(owner_id, fact)
-    return list((graph.get("secrets", {}).get(k) or {}).get("known_by") or [])
+def who_knows_secret(graph, owner_id):
+    """返回知道 owner 秘密的 NPC 列表（基于连接类型）。"""
+    result = []
+    for key, e in (graph.get("relationships") or {}).items():
+        if e.get("b") != owner_id:
+            continue
+        if "secret_leverage" in (e.get("connection_types") or []) or "secret_shared" in (e.get("connection_types") or []):
+            knower = e.get("a")
+            if knower and knower not in result:
+                result.append(knower)
+    return result
 
 
 # ============================================================
 # 共识区域
 # ============================================================
-def add_consensus_region(graph, theme, members, tick=0, level=0.5, visibility="secret"):
+def add_faction(graph, faction_id, name, goal="", members=None, relations=None, tick=0):
     g = copy.deepcopy(graph or {})
-    cid = f"consensus::{hashlib.sha1(theme.encode('utf-8')).hexdigest()[:10]}"
-    g.setdefault("consensus_regions", {})[cid] = {
-        "id": cid, "theme": theme,
-        "members": list(dict.fromkeys(members or [])),
-        "level": _clamp(level), "visibility": visibility,
-        "formed_tick": tick, "history": [],
-    }
-    return g
-
-
-def update_consensus_region(graph, cid, members=None, level=None, visibility=None, tick=0, note=None):
-    g = copy.deepcopy(graph or {})
-    c = g.get("consensus_regions", {}).get(cid)
-    if c is None:
-        return g
-    if members is not None:
-        mems = list(c.get("members") or [])
-        for m in members:
-            if m not in mems:
-                mems.append(m)
-        c["members"] = mems
-    if level is not None:
-        c["level"] = _clamp(level)
-    if visibility is not None and visibility in VALID_CONSENSUS_VISIBILITY:
-        c["visibility"] = visibility
-    if note:
-        hist = list(c.get("history") or [])
-        hist.append(str(note)[:80])
-        c["history"] = hist[-10:]
-    return g
-
-
-def remove_from_consensus(graph, cid, member, tick=0, note=None):
-    g = copy.deepcopy(graph or {})
-    c = g.get("consensus_regions", {}).get(cid)
-    if c is None:
-        return g
-    c["members"] = [m for m in (c.get("members") or []) if m != member]
-    if note:
-        hist = list(c.get("history") or [])
-        hist.append(str(note)[:80])
-        c["history"] = hist[-10:]
-    # 成员空则删除区域
-    if not c["members"]:
-        g.get("consensus_regions", {}).pop(cid, None)
-    return g
-
-
-# ============================================================
-# 阵营
-# ============================================================
-def add_faction(graph, faction_id, name, goal="", members=None, allies=None, hostiles=None, tick=0):
-    g = copy.deepcopy(graph or {})
+    rels = []
+    for r in (relations or []):
+        if isinstance(r, dict) and r.get("type") and r.get("faction"):
+            rels.append({"type": str(r["type"]).strip(), "faction": str(r["faction"]).strip()})
     g.setdefault("factions", {})[faction_id] = {
         "id": faction_id, "name": name, "goal": goal,
         "members": list(dict.fromkeys(members or [])),
-        "allies": list(dict.fromkeys(allies or [])),
-        "hostiles": list(dict.fromkeys(hostiles or [])),
+        "relations": rels,
         "formed_tick": tick, "history": [],
     }
     return g
 
 
-def faction_join(graph, npc_id, faction_id, tick=0, loyalty=0.5):
+def faction_join(graph, npc_id, faction_id, tick=0):
     g = copy.deepcopy(graph or {})
     f = g.get("factions", {}).get(faction_id)
     if f is None:
         return g
     if npc_id not in (f.get("members") or []):
         f.setdefault("members", []).append(npc_id)
-    g.setdefault("npcs", {}).setdefault(npc_id, {})["faction_id"] = faction_id
-    g["npcs"][npc_id]["faction_loyalty"] = _clamp(loyalty)
+    npc_info = g.setdefault("npcs", {}).setdefault(npc_id, {})
+    fids = list(npc_info.get("faction_ids") or [])
+    if faction_id not in fids:
+        fids.append(faction_id)
+    npc_info["faction_ids"] = fids
     hist = list(f.get("history") or [])
     hist.append(f"{npc_id} 加入 (tick={tick})")
     f["history"] = hist[-10:]
@@ -425,9 +358,10 @@ def faction_leave(graph, npc_id, faction_id, tick=0, note=None):
     f = g.get("factions", {}).get(faction_id)
     if f is not None:
         f["members"] = [m for m in (f.get("members") or []) if m != npc_id]
-    if g.get("npcs", {}).get(npc_id, {}).get("faction_id") == faction_id:
-        g["npcs"][npc_id].pop("faction_id", None)
-        g["npcs"][npc_id].pop("faction_loyalty", None)
+    npc_info = g.get("npcs", {}).get(npc_id)
+    if npc_info is not None:
+        fids = [x for x in (npc_info.get("faction_ids") or []) if x != faction_id]
+        npc_info["faction_ids"] = fids
     if f is not None:
         hist = list(f.get("history") or [])
         hist.append(f"{npc_id} 离开 (tick={tick})" + (f": {note}" if note else ""))
@@ -463,12 +397,12 @@ def set_faction_relation(graph, faction_a, faction_b, relation_type, tick=0):
 # ============================================================
 # 舆论
 # ============================================================
-def create_rumor(graph, content, source, tick=0, credibility=0.5, rumor_type="fact", targets=None):
+def create_rumor(graph, content, source, tick=0, credibility=0.5, targets=None):
     g = copy.deepcopy(graph or {})
     rid = f"rumor::{uuid.uuid4().hex[:10]}"
     g.setdefault("rumors", {})[rid] = {
         "id": rid, "content": str(content)[:200], "source": source,
-        "credibility": _clamp(credibility), "type": rumor_type,
+        "credibility": _clamp(credibility), "type": "fact",
         "heat": 1.0, "created_tick": tick,
         "known_by": list(dict.fromkeys([source] + (targets or []))),
         "history": [],
@@ -483,10 +417,8 @@ def spread_rumor(graph, rumor_id, from_npc, to_npc, tick=0, distortion=0.0):
         return g
     if to_npc not in (r.get("known_by") or []):
         r["known_by"] = list(r.get("known_by") or []) + [to_npc]
-    # 可信度衰减 + 失真
+    # 可信度衰减
     r["credibility"] = _clamp(r.get("credibility", 0.5) - 0.05 - abs(distortion) * 0.1)
-    if distortion and abs(distortion) > 0.3:
-        r["type"] = "distorted"
     r["heat"] = min(1.0, r.get("heat", 0.0) + 0.1)
     hist = list(r.get("history") or [])
     hist.append(f"{from_npc}->{to_npc} (tick={tick})")
@@ -501,77 +433,6 @@ def decay_rumors(graph, tick=0, half_life=5.0):
         r["heat"] = max(0.0, r.get("heat", 1.0) * (0.5 ** (age / max(1.0, half_life))))
         if r["heat"] < 0.05 and r.get("type") != "archived":
             r["type"] = "archived"
-    return g
-
-
-# ============================================================
-# 声誉（全局/群体层）
-# ============================================================
-def update_reputation(graph, scope="global", faction_id=None, delta=0.0, tick=0):
-    g = copy.deepcopy(graph or {})
-    rep = g.setdefault("reputation", {"global": 0.5, "factions": {}})
-    if scope == "global":
-        rep["global"] = _clamp(rep.get("global", 0.5) + delta)
-    elif scope == "faction" and faction_id:
-        cur = rep.setdefault("factions", {}).get(faction_id, 0.5)
-        rep["factions"][faction_id] = _clamp(cur + delta)
-    return g
-
-
-# ============================================================
-# 恩怨 / 债务
-# ============================================================
-def add_grudge(graph, owner, target, reason, severity=0.5, tick=0):
-    g = copy.deepcopy(graph or {})
-    lst = g.setdefault("grudges", {}).setdefault(owner, [])
-    lst.append({
-        "target": target, "reason": str(reason)[:120],
-        "severity": _clamp(severity), "tick": tick,
-    })
-    g["grudges"][owner] = lst[-20:]
-    return g
-
-
-def add_debt(graph, owner, target, reason, severity=0.5, tick=0):
-    g = copy.deepcopy(graph or {})
-    lst = g.setdefault("debts", {}).setdefault(owner, [])
-    lst.append({
-        "target": target, "reason": str(reason)[:120],
-        "severity": _clamp(severity), "tick": tick,
-    })
-    g["debts"][owner] = lst[-20:]
-    return g
-
-
-def resolve_grudge(graph, owner, target, reason=None, amount=0.3):
-    g = copy.deepcopy(graph or {})
-    lst = g.get("grudges", {}).get(owner, [])
-    new_lst = []
-    for it in lst:
-        if it.get("target") == target and (reason is None or it.get("reason") == reason):
-            new_sev = _clamp(it.get("severity", 0.5) - amount)
-            if new_sev > 0.05:
-                it["severity"] = new_sev
-                new_lst.append(it)
-        else:
-            new_lst.append(it)
-    g.setdefault("grudges", {})[owner] = new_lst
-    return g
-
-
-def resolve_debt(graph, owner, target, reason=None, amount=0.3):
-    g = copy.deepcopy(graph or {})
-    lst = g.get("debts", {}).get(owner, [])
-    new_lst = []
-    for it in lst:
-        if it.get("target") == target and (reason is None or it.get("reason") == reason):
-            new_sev = _clamp(it.get("severity", 0.5) - amount)
-            if new_sev > 0.05:
-                it["severity"] = new_sev
-                new_lst.append(it)
-        else:
-            new_lst.append(it)
-    g.setdefault("debts", {})[owner] = new_lst
     return g
 
 
@@ -630,49 +491,53 @@ def apply_update(graph, update, npcs=None, tick=0):
         return record_interaction(
             graph, update.get("a"), update.get("b"), tick=tick,
             df=float(update.get("df", 0.0)), dt=float(update.get("dt", 0.0)),
-            dtension=float(update.get("dtension", 0.0)),
             interaction_type=update.get("interaction_type", ""),
             note=update.get("note"), connection_type=update.get("connection_type"),
         )
     if op == "reveal":
-        return expand_known_by(graph, update.get("owner"), update.get("fact"), update.get("knower"), tick=tick)
+        owner = update.get("owner")
+        knower = update.get("knower")
+        fact = update.get("fact", "")
+        shared = bool(update.get("shared", False))
+        if knower and knower != "player" and knower != owner:
+            return add_secret_connection(graph, owner, knower, shared=shared, tick=tick, fact=fact)
+        return graph
     if op == "set":
         return set_relationship(graph, update.get("a"), update.get("b"), **(update.get("fields") or {}))
+    if op == "edge_delta":
+        attr = str(update.get("attr", "") or "").strip().lower()
+        a = str(update.get("a", "") or "").strip()
+        b = str(update.get("b", "") or "").strip()
+        if attr not in VALID_EDGE_ATTRS or not a or not b or a == b:
+            return graph
+        rel = get_relationship(graph, a, b)
+        try:
+            value = float(rel.get(attr, 0.0) or 0.0) + float(update.get("delta", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return graph
+        return set_relationship(
+            graph, a, b,
+            **{attr: _clamp(value), "last_interaction_type": "edge_delta"},
+        )
     if op == "connect":
         return connect(graph, update.get("a"), update.get("b"), update.get("connection_type"),
                       tick=tick, strength=update.get("strength", 0.5), note=update.get("note"))
     if op == "disconnect":
         return disconnect(graph, update.get("a"), update.get("b"), tick=tick, note=update.get("note"),
                          dormant=update.get("dormant", True))
-    if op == "consensus_add":
-        return add_consensus_region(graph, update.get("theme"), update.get("members", []),
-                                   tick=tick, level=update.get("level", 0.5),
-                                   visibility=update.get("visibility", "secret"))
-    if op == "consensus_remove":
-        return remove_from_consensus(graph, update.get("consensus_id"), update.get("member"), tick=tick, note=update.get("note"))
     if op == "faction_join":
-        return faction_join(graph, update.get("npc"), update.get("faction"), tick=tick, loyalty=update.get("loyalty", 0.5))
+        return faction_join(graph, update.get("npc"), update.get("faction"), tick=tick)
     if op == "faction_leave":
         return faction_leave(graph, update.get("npc"), update.get("faction"), tick=tick, note=update.get("note"))
     if op == "rumor_create":
         g, _ = create_rumor(graph, update.get("content"), update.get("source"), tick=tick,
-                           credibility=update.get("credibility", 0.5), rumor_type=update.get("rumor_type", "fact"),
+                           credibility=update.get("credibility", 0.5),
                            targets=update.get("targets"))
         return g
     if op == "rumor_spread":
         return spread_rumor(graph, update.get("rumor_id"), update.get("from"), update.get("to"), tick=tick,
                           distortion=float(update.get("distortion", 0.0)))
-    if op == "reputation_change":
-        return update_reputation(graph, scope=update.get("scope", "global"), faction_id=update.get("faction"),
-                               delta=float(update.get("delta", 0.0)), tick=tick)
-    if op == "debt_add":
-        return add_debt(graph, update.get("owner"), update.get("target"), update.get("reason", ""),
-                       severity=float(update.get("severity", 0.5)), tick=tick)
-    if op == "grudge_add":
-        return add_grudge(graph, update.get("owner"), update.get("target"), update.get("reason", ""),
-                         severity=float(update.get("severity", 0.5)), tick=tick)
     if op == "player_catalyst":
-        # 玩家介入：创建/加强边
         return record_interaction(graph, update.get("a"), update.get("b"), tick=tick,
                                 df=float(update.get("df", 0.05)), dt=float(update.get("dt", 0.03)),
                                 note=update.get("note", "玩家催化"), connection_type=update.get("connection_type"))
@@ -702,49 +567,46 @@ def social_context_for_npc(graph, npc_id, npcs, tick=None):
     lines = []
     rels = (graph or {}).get("relationships") or {}
     for key, e in rels.items():
-        if e.get("a") != npc_id and e.get("b") != npc_id:
+        if e.get("a") != npc_id:
             continue
-        other = e["b"] if e.get("a") == npc_id else e["a"]
+        other = e.get("b")
         oname = (npcs or {}).get(other, {}).get("name", other)
         ct = ",".join(e.get("connection_types") or []) or "无"
+        via_txt = ""
+        if e.get("via"):
+            via_txt = f"，经{(npcs or {}).get(e['via'], {}).get('name', e['via'])}牵线"
         lines.append(
             f"- {oname}：熟悉{e.get('familiarity',0):.2f}/信任{e.get('trust',0):.2f}"
-            f"/紧张{e.get('tension',0):.2f}/亲和{e.get('affinity',0):.2f}"
-            f"（互动{e.get('interactions',0)}次，连接：{ct}）"
+            f"/亲和{e.get('affinity',0):.2f}/畏惧{e.get('fear',0):.2f}"
+            f"/怨恨{e.get('resentment',0):.2f}/依赖{e.get('dependency',0):.2f}"
+            f"（互动{e.get('interactions',0)}次，连接：{ct}{via_txt}）"
         )
-    sec_lines = []
-    for sid, s in ((graph or {}).get("secrets") or {}).items():
-        if s.get("owner") == npc_id:
-            others = [x for x in (s.get("known_by") or []) if x != npc_id]
-            sec_lines.append(f"- 你自己的秘密「{str(s.get('fact',''))[:24]}…」已知者：{', '.join(others) or '仅自己'}")
-        elif npc_id in (s.get("known_by") or []):
-            oname = (npcs or {}).get(s.get("owner"), {}).get("name", s.get("owner"))
-            sec_lines.append(f"- {oname}的秘密「{str(s.get('fact',''))[:24]}…」：你知道")
     out = []
     if lines:
         out.append("[社交网络-你认识的人]\n" + "\n".join(lines))
-    if sec_lines:
-        out.append("[社交网络-秘密知情]\n" + "\n".join(sec_lines))
-    # 共识区域
-    cr_lines = []
-    for cid, c in ((graph or {}).get("consensus_regions") or {}).items():
-        if npc_id in (c.get("members") or []):
-            cr_lines.append(f"- 共识「{c.get('theme','')}」（成员{len(c.get('members') or [])}人，一致度{c.get('level',0):.2f}）")
-    if cr_lines:
-        out.append("[社交网络-你所属的共识]\n" + "\n".join(cr_lines))
-    # 阵营
-    npc_info = (graph or {}).get("npcs", {}).get(npc_id, {})
-    fid = npc_info.get("faction_id")
-    if fid:
-        f = (graph or {}).get("factions", {}).get(fid, {})
-        out.append(f"[社交网络-阵营] {f.get('name', fid)}（忠诚度{npc_info.get('faction_loyalty', 0.5):.2f}）")
-    # 恩怨/债务
-    gr = [g for g in ((graph or {}).get("grudges", {}).get(npc_id) or []) if g.get("severity", 0) > 0.1]
-    db = [d for d in ((graph or {}).get("debts", {}).get(npc_id) or []) if d.get("severity", 0) > 0.1]
-    if gr:
-        out.append("[社交网络-恩怨]\n" + "\n".join(f"- 对{g['target']}：{g['reason']}（强度{g['severity']:.2f}）" for g in gr[:5]))
-    if db:
-        out.append("[社交网络-债务]\n" + "\n".join(f"- 欠{d['target']}：{d['reason']}（强度{d['severity']:.2f}）" for d in db[:5]))
+    # 阵营：筛选 members 含 npc_id 的阵营，提供完整内容
+    f_lines = []
+    for fid, f in ((graph or {}).get("factions") or {}).items():
+        if not isinstance(f, dict):
+            continue
+        if npc_id not in (f.get("members") or []):
+            continue
+        rels = f.get("relations") or []
+        rel_txt = ", ".join(f"{r.get('type')}:{r.get('faction')}" for r in rels) if rels else "无"
+        member_names = [str((npcs or {}).get(m, {}).get("name", m)) for m in members]
+        f_lines.append(
+            f"- id:{fid}（后台） | 名称:{f.get('name', fid)} | 目标:{f.get('goal', '')} "
+            f"| 成员:{'、'.join(member_names) if member_names else '无'} | 关系:{rel_txt}"
+        )
+    if f_lines:
+        out.append("[社交网络-你的阵营]\n" + "\n".join(f_lines))
+    # 舆论（该 NPC 已知的）
+    rumor_lines = []
+    for rid, r in ((graph or {}).get("rumors") or {}).items():
+        if npc_id in (r.get("known_by") or []):
+            rumor_lines.append(f"- {str(r.get('content',''))[:40]}（可信度{r.get('credibility',0):.2f}，热度{r.get('heat',0):.2f}）")
+    if rumor_lines:
+        out.append("[社交网络-你听过的舆论]\n" + "\n".join(rumor_lines[:5]))
     return "\n".join(out)
 
 

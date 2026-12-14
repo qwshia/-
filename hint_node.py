@@ -10,9 +10,10 @@ from langchain_core.messages import HumanMessage
 from config import actor_llm
 from state import AgentState
 from utils import _get_item_names
+from rag_manager import get_world_memory
 
 
-async def hint_node(state: AgentState) -> dict:
+async def hint_node(state: AgentState, config=None) -> dict:
     scene = state.get("current_scene", "未知")
     history = state.get("history", []) or []
     npcs = state.get("npcs") or {}
@@ -22,6 +23,16 @@ async def hint_node(state: AgentState) -> dict:
     clues = state.get("player_revealed_clues") or []
     ending_goal = state.get("ending_goal", "")
     global_truth = state.get("global_truth", "")
+
+    thread_id = ""
+    if isinstance(config, dict):
+        thread_id = config.get("configurable", {}).get("thread_id", "")
+    else:
+        try:
+            thread_id = getattr(config, "configurable", {}).get("thread_id", "")
+        except Exception:
+            thread_id = ""
+    world_memory = get_world_memory(thread_id, 5) if thread_id else ""
 
     dialog = []
     for e in history:
@@ -61,6 +72,8 @@ async def hint_node(state: AgentState) -> dict:
 
     clues_txt = "\n".join(f"- {c}" for c in clues) or "（无）"
 
+    world_memory_txt = world_memory.strip() or "（无）"
+
     prompt = (
         "你是导演. 玩家迷茫向你求助.\n"
         "[任务] 结合处境/线索/场景/物品, 输出2-4句提示, 告诉玩家最该做什么(找谁追问/调查哪里/验证疑点/打开某物).\n"
@@ -72,8 +85,9 @@ async def hint_node(state: AgentState) -> dict:
         f"[主线目标] {ending_goal}\n"
         f"[底层真相-后台不透露] {global_truth}\n"
         f"[当前场景] {scene}\n"
-        f"[玩家已掌握线索]\n{clues_txt}\n"
-        f"[场景一览]\n{scene_txt}\n"
+f"[玩家已掌握线索]\n{clues_txt}\n"
+f"[最近世界事件]\n{world_memory_txt}\n"
+f"[场景一览]\n{scene_txt}\n"
         f"[物品一览]\n{item_txt}\n"
         f"[近期对话]\n{dialog_txt}\n\n"
         "[输出格式] 直接输出提示文字, 不要JSON."

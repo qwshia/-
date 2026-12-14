@@ -6,7 +6,7 @@ from collections import deque
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 
-from config import ACTOR_API_KEY, ACTOR_BASE_URL, _thinking_extra
+from config import LLM_API_KEY, LLM_BASE_URL, _thinking_extra
 from utils import _parse_json
 
 
@@ -39,16 +39,16 @@ ASSET_SIZES = {
 }
 BG_STYLE_SUFFIX = "像素艺术风格,2D伪2.5D微倾斜俯视视角,2D游戏背景,纯背景地形与墙面底图,绝对空旷,无任何家具/障碍物/可拾取物品,下半部分是连续地板且可带地砖拼花或地毯等地面装饰,地面材质纹理清晰."
 BG_PROMPT_TEMPLATE = ""
-SCENE_LAYOUT_MODEL = "doubao-seed-evolving"
+SCENE_LAYOUT_MODEL = "qwen4-35b-a3b"
 scene_layout_llm = ChatOpenAI(
     model=SCENE_LAYOUT_MODEL,
-    api_key=ACTOR_API_KEY,
-    base_url=ACTOR_BASE_URL,
+    api_key=LLM_API_KEY,
+    base_url=LLM_BASE_URL,
     temperature=0.2,
     timeout=300,
     max_retries=3,
     max_tokens=4096,
-    extra_body=_thinking_extra(SCENE_LAYOUT_MODEL, ACTOR_BASE_URL),
+    extra_body=_thinking_extra(SCENE_LAYOUT_MODEL, LLM_BASE_URL),
     stream_usage=True,
 )
 

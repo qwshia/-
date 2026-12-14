@@ -6,15 +6,20 @@ from datetime import datetime
 import chromadb
 
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
-from langchain_huggingface import HuggingFaceEmbeddings
+try:
+    from langchain_huggingface import HuggingFaceEmbeddings
+except Exception:
+    from langchain_community.embeddings import HuggingFaceEmbeddings
 
 # === 新增适配器：包装 LangChain 的 Embeddings，兼容 ChromaDB 新版本 ===
 class ChromaEmbeddingAdapter:
     def __init__(self, model_name):
         self._model = HuggingFaceEmbeddings(
             model_name=model_name,
-            model_kwargs={"device": "cpu"},
+            model_kwargs={"device": "cpu", "local_files_only": True},
             encode_kwargs={"normalize_embeddings": True},
         )
 
@@ -57,60 +62,88 @@ def add_npc_dialog(thread_id: str, npc_id: str, text: str, metadata: dict):
     except Exception as e:
         print(f"[RAG写入失败] {e}")
 
-async def search_npc_dialog(thread_id: str, npc_id: str, query: str, top_k: int = 2) -> str:
-    """检索该 NPC 相关的历史对话"""
+async def search_npc_dialog(thread_id: str, npc_id: str, query: str, top_k: int = 10) -> str:
+    """检索该 NPC 相关的长期记忆（对话+动作，每条独立检索）。
+
+    尽量使用语义检索（向量相似度），减少关键词过滤。
+    一轮对话作为一次检索结果，动作类记忆也作为一次独立检索结果。
+    按时间戳降序排列，确保最新内容优先被检索到。
+    """
     if not isinstance(query, str):
         query = str(query)
-        
-    # 1. 剔除所有标点符号和特殊字符
+    if not query.strip():
+        return ""
+
+    # 轻度清洗：仅去除标点和特殊符号，不做停用词过滤，保留语义
     import re
-    query = re.sub(r"[^\w\u4e00-\u9fa5]", "", query)
-    
-    # 2. 建立超强停用词表，屏蔽代词、语气词、高频无实意词以及指令词
-    _stopwords = [
-        "的", "了", "和", "是", "就", "都", "而", "及", "与", "着", "或", "一个", "没有", "我们", "你们", "他们", 
-        "吗", "呢", "吧", "啊", "哦", "嗯", "呀", "哪", "谁", "什么", "怎么", "这个", "那个", "这样", "那样",
-        "我", "你", "他", "她", "它", "这", "那", "不", "在", "人", "上", "下", "有", "个", "到", "说", "要", 
-        "去", "会", "看", "好", "自己", "没", "过", "想", "能", "多", "还", "把", "被", "让", "给", "向", "往",
-        "给我", "给你", "拿去", "拿过来", "递给我", "脱掉", "穿上", "过来", "收下", "交出", "给我吧", "给你吧"
-    ]
-    for w in _stopwords:
-        query = query.replace(w, "")
-        
-    query = query.strip()
-    
-    # 3. 如果过滤完只剩下 2 个字符以内，说明全无实意，直接返回空，不浪费向量检索性能
-    if len(query) < 2:
+    query = re.sub(r"[^\w\u4e00-\u9fa5\s]", "", query).strip()
+    if len(query) < 1:
         return ""
 
     def _query():
         return npc_dialogs.query(
             query_texts=[query],
-            n_results=top_k,
+            n_results=top_k * 3,
             where={"$and": [{"thread_id": thread_id}, {"npc_id": npc_id}]}
         )
     try:
         results = await asyncio.to_thread(_query)
         docs = results.get("documents", [[]])[0]
+        metadatas = results.get("metadatas", [[]])[0]
         distances = results.get("distances", [[]])[0] if results.get("distances") else []
         if not docs:
             return ""
-        
-        # 距离阈值截断：ChromaDB 默认 L2 距离，越大越不相关。仅保留距离 < 1.2 的结果
-        filtered_docs = []
+
+        # 组装：(文档, 距离, 时间戳)
+        items = []
         for i, d in enumerate(docs):
-            if distances and i < len(distances) and distances[i] > 1.2:
-                continue
-            filtered_docs.append(d)
-            
-        if not filtered_docs:
-            return ""
-        return "\n".join([f"- {d}" for d in filtered_docs])
+            dist = distances[i] if distances and i < len(distances) else 999.0
+            meta = metadatas[i] if metadatas and i < len(metadatas) else {}
+            ts = str(meta.get("timestamp", "") or "")
+            items.append((d, dist, ts))
+
+        # 按距离升序（语义相似度优先），距离相近时按时间戳降序（最新优先）
+        items.sort(key=lambda x: (x[1], _ts_sort_key(x[2])))
+
+        # 取前 top_k 条
+        selected = items[:top_k]
+        return "\n".join([f"- {d}" for d, _, _ in selected])
     except Exception as e:
         import traceback
         traceback.print_exc()
         print(f"[RAG检索失败] {e}")
         return ""
+
+
+def get_world_memory(thread_id: str, limit: int = 10) -> str:
+    """按 thread_id 读取最近的世界流程记忆（script_summaries 字段），排除开局快照。"""
+    if not thread_id:
+        return ""
+    try:
+        res = script_summaries.get(where={"thread_id": thread_id})
+        docs = res.get("documents", []) if isinstance(res, dict) else []
+        if not docs:
+            return ""
+        if isinstance(docs[0], list):
+            docs = docs[0]
+        # 排除开局快照（以 "玩家要求：" 开头的摘要）
+        filtered = [d for d in docs if not str(d).lstrip().startswith("玩家要求：")]
+        if not filtered:
+            return ""
+        return "\n".join(str(d) for d in filtered[-limit:] if d)
+    except Exception as e:
+        print(f"[世界记忆读取失败] {e}")
+        return ""
+def _ts_sort_key(ts):
+    """将 ISO 时间戳转为可比较的浮点数，用于排序。解析失败返回 0。"""
+    if not ts:
+        return 0.0
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(ts).timestamp()
+    except Exception:
+        return 0.0
+
 
 def add_script_summary(thread_id: str, task: str, summary: str):
     """将剧本摘要写入向量库"""
@@ -133,3 +166,37 @@ async def search_script_summary(query: str, top_k: int = 1) -> str:
         return "\n".join(docs)
     except Exception:
         return ""
+
+
+async def retrieve_npc_memory(thread_id: str, npc_id: str, query: str, top_k: int = 5) -> str:
+    """统一检索 NPC 长期记忆（个人 L2 子集）。
+
+    所有 NPC 节点（npc_worker、p2p_node、short_plan_node 等）均通过本接口
+    检索长期记忆，参数统一，返回格式统一。RAG 只检索，不写入。
+    """
+    return await search_npc_dialog(thread_id, npc_id, query, top_k=top_k)
+
+
+def get_recent_npc_memory(thread_id: str, npc_id: str, n: int = 10) -> str:
+    """按时间截取 NPC 最近的长期记忆（对话/动作/观察/状态变化）。"""
+    if not thread_id or not npc_id or n <= 0:
+        return ""
+    try:
+        res = npc_dialogs.get(where={"$and": [{"thread_id": thread_id}, {"npc_id": npc_id}]})
+    except Exception:
+        return ""
+    docs = res.get("documents", []) if isinstance(res, dict) else []
+    metas = res.get("metadatas", []) if isinstance(res, dict) else []
+    if docs and isinstance(docs[0], list):
+        docs = docs[0]
+        metas = metas[0] if (metas and isinstance(metas[0], list)) else metas
+    items = []
+    for i, d in enumerate(docs or []):
+        meta = metas[i] if (isinstance(metas, list) and i < len(metas)) else {}
+        if isinstance(meta, dict) and str(meta.get("npc_id", "")) not in ("", npc_id):
+            continue
+        ts = str((meta or {}).get("timestamp", "") or "")
+        items.append((str(d), ts))
+    items.sort(key=lambda x: _ts_sort_key(x[1]))
+    selected = [d for d, _ in items[-n:]]
+    return "\n".join(f"- {d}" for d in selected if str(d).strip())

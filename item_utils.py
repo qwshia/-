@@ -54,12 +54,6 @@ def npc_in_scene(npc_name, npcs, current_scene):
     return False
 
 
-def bio_available(p, npcs, current_scene):
-    """该物品的生物锁部分当前是否可被验证（bio_holder 在场）。"""
-    bh = bio_holder_of(p)
-    return npc_in_scene(bh, npcs, current_scene) if bh else False
-
-
 def player_has_item(name, player_items, props):
     if not name:
         return False
@@ -76,10 +70,6 @@ def player_has_item(name, player_items, props):
                 continue
             return True
     return False
-
-
-def player_has_key(key, player_items, props):
-    return player_has_item(key, player_items, props)
 
 
 def unlock_missing(p, player_items, props, npcs=None, current_scene=""):

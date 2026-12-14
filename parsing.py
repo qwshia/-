@@ -134,13 +134,16 @@ def _strip_attire_affixes(s: str) -> str:
     return s.strip(_ATTIRE_STRIP)
 
 
-def _apply_attire(cur, action: str, item) -> dict:
-    if not isinstance(cur, dict):
-        if isinstance(cur, str):
-            cur = {"全装": cur.strip()} if cur.strip() and cur.strip() not in ("", "无") else {}
+def _apply_attire(cur, action: str, item) -> list:
+    if isinstance(cur, str):
+        cur = [cur.strip()] if cur.strip() and cur.strip() not in ("", "无") else []
+    elif not isinstance(cur, list):
+        if isinstance(cur, dict):
+            cur = [str(v).strip() for v in cur.values() if str(v).strip() and str(v).strip() != "无"]
         else:
-            cur = {}
-    cur = dict(cur)
+            cur = []
+    cur = [str(x).strip() for x in cur if str(x).strip() and str(x).strip() != "无"]
+
     if isinstance(item, (list, tuple)):
         items = [str(x) for x in item]
     else:
@@ -151,55 +154,19 @@ def _apply_attire(cur, action: str, item) -> dict:
             it_s = (it or "").strip() if isinstance(it, str) else str(it).strip()
             it_core = _strip_attire_affixes(it_s) or it_s
             if any(k in it_s for k in ("全部", "所有", "衣服")) or it_core in ("衣服", "衣", "全部", "所有", "全身", "全部衣服"):
-                return {}
-        for key in list(cur.keys()):
-            val = str(cur.get(key, "") or "")
-            val_core = _strip_attire_affixes(val) or val
-            for it in items:
-                it_s = (it or "").strip() if isinstance(it, str) else str(it).strip()
-                it_core = _strip_attire_affixes(it_s) or it_s
-                matched = False
-                if it_s and (it_s in val or val in it_s or it_s in key or key in it_s
-                             or it_core in val_core or val_core in it_core):
-                    matched = True
-                # 长句包含：value（或其核心词）出现在长句中
-                if not matched:
-                    # 滑动窗口：val_core 中任意长度>=2 的子串出现在 it_s 中
-                    for L in range(min(len(val_core), 4), 1, -1):
-                        for i in range(len(val_core) - L + 1):
-                            sub = val_core[i:i+L]
-                            if sub and sub in it_s:
-                                matched = True
-                                break
-                        if matched:
-                            break
-                if matched:
-                    del cur[key]
-                    break
-        return cur
+                return []
+        targets = {( (it or "").strip() if isinstance(it, str) else str(it).strip() ) for it in items}
+        return [g for g in cur if str(g).strip() not in targets]
 
     # put_on
     for it in items:
         it_s = (it or "").strip() if isinstance(it, str) else str(it).strip()
-        if it_s and it_s not in [str(v) for v in cur.values()]:
-            cur["外衣"] = it_s
+        if it_s and it_s not in cur:
+            cur.append(it_s)
     return cur
 
 
-_NPC_CMD_PREFIX = re.compile(r"^\s*[!！]\s*@(?:子|npc_)?\d+\s*")
-
-
-def _is_npc_command(msg: str) -> bool:
-    """是否以 !令 @N 开头（NPC 指令的唯一显式入口）。"""
-    return bool(_NPC_CMD_PREFIX.match(msg or ""))
-
-
-def _strip_npc_cmd_prefix(msg: str) -> str:
-    """剥掉 !令 @N 前缀，返回剩余内容（给 _parse_* 识别与 prompt 用）。"""
-    return _NPC_CMD_PREFIX.sub("", msg or "", count=1).strip()
-
-
-_STEAL_VERB_RE = re.compile(r"^(?:偷|窃取|顺走|拿走)\s*")
+_STEAL_VERB_RE = re.compile(r"^偷\s*")
 
 
 def _parse_steal_cmd(msg: str) -> dict | None:
@@ -219,44 +186,9 @@ def _parse_steal_cmd(msg: str) -> dict | None:
     if not rest:
         return None
     parts = rest.split()
-    if len(parts) == 1:
-        return {"npc_name": parts[0].strip(_ATTIRE_STRIP), "item_name": ""}
-    npc_name = parts[0].strip(_ATTIRE_STRIP)
-    item_name = parts[-1].strip(_ATTIRE_STRIP)
-    if not item_name:
+    if not parts:
         return None
-    return {"npc_name": npc_name, "item_name": item_name}
+    return {"npc_name": parts[0].strip(_ATTIRE_STRIP), "item_name": ""}
 
 
 _PROBE_WORDS = ("套话", "套你话", "逼问", "追问", "审问", "盘问", "质问", "试探", "施压", "逼供", "威胁")
-
-
-_USE_RE = re.compile(r"^[!！]\s*使用\s*([\u4e00-\u9fa5A-Za-z0-9（）()]{1,12})")
-
-
-def _parse_use_cmd(msg: str) -> dict | None:
-    """解析道具使用指令：!使用 道具 [对 目标]。
-    返回 {"item": "道具名", "target": "目标名"} 或 None。"""
-    if not msg:
-        return None
-    text = msg.lstrip().lstrip("!！").strip()
-    if not text.startswith("使用"):
-        return None
-    body = text[2:].strip()
-    if not body:
-        return None
-    item_name = ""
-    target = ""
-    if "对" in body:
-        left, _, right = body.partition("对")
-        item_name = left.strip(_ATTIRE_STRIP)
-        target = right.strip(_ATTIRE_STRIP)
-    elif "给" in body:
-        left, _, right = body.partition("给")
-        item_name = left.strip(_ATTIRE_STRIP)
-        target = right.strip(_ATTIRE_STRIP)
-    else:
-        item_name = body.strip(_ATTIRE_STRIP)
-    if not item_name:
-        return None
-    return {"item": item_name, "target": target}

@@ -373,7 +373,6 @@ async def build_ui_state(thread_id: str, state: dict, view: str = "full") -> dic
             
             player_items.append({
                 "name": name,
-                "count": it.get("count", 1),
                 "desc": raw_desc,
                 "locked": bool(it.get("locked")),
                 "lock_mode": str(it.get("lock_mode", "") or "").strip(),
@@ -616,7 +615,6 @@ async def build_ui_state(thread_id: str, state: dict, view: str = "full") -> dic
         "clues": clues,
         "world_events": world_events,
         "all_npcs_detail": all_npcs_detail,
-        "active_crisis": state.get("active_crisis") or {},
         "secrets_revealed": state.get("secrets_revealed") or [],
         "p2p_transcript": state.get("p2p_transcript", ""),
         "social_graph": state.get("social_graph") or {},
@@ -659,7 +657,7 @@ def _take_snapshot(thread_id: str, player_msg: str, ui_state: dict) -> None:
 @app.post("/game/new")
 async def new_game(req: NewGameReq):
     graph_app = state["app"]
-    config = {"configurable": {"thread_id": req.thread_id}}
+    config = {"configurable": {"thread_id": req.thread_id}, "recursion_limit": 100}
     
     snapshot = await graph_app.aget_state(config)
     if snapshot.values.get("npcs"):
@@ -685,7 +683,7 @@ async def new_game(req: NewGameReq):
 @app.post("/game/act")
 async def act(req: ActReq):
     graph_app = state["app"]
-    config = {"configurable": {"thread_id": req.thread_id}}
+    config = {"configurable": {"thread_id": req.thread_id}, "recursion_limit": 100}
     
     try:
         # 玩家行动，全量返回最新状态（前端做全量刷新）
@@ -699,7 +697,7 @@ async def act(req: ActReq):
 @app.get("/game/state/{thread_id}")
 async def get_state(thread_id: str, view: str = "full"):
     graph_app = state["app"]
-    config = {"configurable": {"thread_id": thread_id}}
+    config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 100}
     try:
         snapshot = await graph_app.aget_state(config)
         ui_state = await build_ui_state(thread_id, snapshot.values, view=view)
